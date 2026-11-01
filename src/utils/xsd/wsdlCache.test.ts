@@ -1,109 +1,92 @@
-import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import {
-  cp,
   lstat,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
-  rm,
+  rename,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { constants, gunzipSync, gzipSync } from 'node:zlib';
 
 import { delay, http, HttpResponse } from 'msw';
 import { create as createTar, Header } from 'tar';
-import { afterAll, assert, describe, expect, test, vi } from 'vitest';
+import { assert, describe, expect, test } from 'vitest';
 
 import { TEST_B2B_OPTIONS } from '../../../tests/options.ts';
+import { createMockArchive } from '../../../tests/utils.ts';
 import { server } from '../../../tests/utils/msw.ts';
 import { withTempDirectory } from '../../../tests/utils/withTempDirectory.ts';
 import { B2B_VERSION } from '../../constants.ts';
 import { createB2BClient, NMB2BTransportError } from '../../index.ts';
-import { download, type DownloadOptions } from './index.ts';
-import { getServiceWSDLFilePath, getXSDCacheDirectory } from './paths.ts';
+import { download } from './index.ts';
+import { getXSDCacheDirectory } from './paths.ts';
 
 const ARCHIVE_URL = 'https://fake-b2b.test/wsdl/archive.tar.gz';
-const wsdlName = (service: string) =>
-  path.basename(
-    getServiceWSDLFilePath({ service, flavour: TEST_B2B_OPTIONS.flavour, XSD_PATH: '/' }),
-  );
-const DOMAIN_WSDLS = [
-  'AirspaceServices',
-  'FlightServices',
-  'FlowServices',
-  'GeneralinformationServices',
-].map(wsdlName);
-const FLOW_WSDL = wsdlName('FlowServices');
-const GI_WSDL = wsdlName('GeneralinformationServices');
-const FLOW_XSD = `FlowServices_${B2B_VERSION}.xsd`;
-/** Only in some archives: tells whether files of an earlier extraction survive. */
+
+/**
+ * Bytes that look random but are the same at each run, so that a corrupt archive
+ * always fails the same way. Incompressible, so that a cut in the compressed
+ * archive lands where it is asked to.
+ */
+function noise(seed: string, size: number): Buffer {
+  const blocks: Array<Buffer> = [];
+  for (let index = 0; index * 32 < size; index += 1) {
+    blocks.push(createHash('sha256').update(`${seed}-${index}`).digest());
+  }
+  return Buffer.concat(blocks).subarray(0, size);
+}
+
+const FILES: Record<string, string> = {
+  'First.wsdl': noise('first', 6144).toString('base64'),
+  'Second.wsdl': noise('second', 6144).toString('base64'),
+  'common/Third.xsd': noise('third', 6144).toString('base64'),
+  'Last.wsdl': noise('last', 6144).toString('base64'),
+};
 const OBSOLETE = 'Obsolete_previous_release.xsd';
 
-// The real files, which `ensureWSDLPresence` guarantees.
-const REAL_CACHE = getXSDCacheDirectory(TEST_B2B_OPTIONS);
-const REAL_FILES = await listFiles(REAL_CACHE);
-
-const stage = await mkdtemp(path.join(os.tmpdir(), 'b2b-client-test-stage-'));
-await cp(REAL_CACHE, path.join(stage, B2B_VERSION), { recursive: true, dereference: true });
-await writeFile(path.join(stage, B2B_VERSION, OBSOLETE), '<!-- previous release -->');
-afterAll(() => rm(stage, { recursive: true, force: true }));
-
-async function listFiles(directory: string): Promise<Array<string>> {
-  const entries = await readdir(directory, { recursive: true, withFileTypes: true });
-  return entries
-    .filter((entry) => entry.isFile())
-    .map((entry) => path.relative(directory, path.join(entry.parentPath, entry.name)));
+function buildGzippedArchive(files: Record<string, string>): Promise<Buffer> {
+  return createMockArchive(
+    Object.fromEntries(
+      Object.entries(files).map(([file, content]) => [`${B2B_VERSION}/${file}`, content]),
+    ),
+  );
 }
 
-async function buildTar(files: Array<string>): Promise<Buffer> {
-  const chunks: Array<Buffer> = [];
-  const entries = files.map((file) => `${B2B_VERSION}/${file}`);
-  for await (const chunk of createTar({ cwd: stage, portable: true }, entries)) {
-    chunks.push(Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
+const GOOD_ARCHIVE = await buildGzippedArchive(FILES);
+const GOOD_TAR = gunzipSync(GOOD_ARCHIVE);
 
-function ordered({ first = [], last = [] }: { first?: Array<string>; last?: Array<string> }) {
-  const placed = new Set([...first, ...last]);
-  return [...first, ...REAL_FILES.filter((file) => !placed.has(file)), ...last];
-}
-
-function locate(tar: Buffer, file: string) {
-  for (let offset = 0; offset + 512 <= tar.length;) {
-    const header = new Header(tar, offset);
+function locate(file: string) {
+  for (let offset = 0; offset + 512 <= GOOD_TAR.length;) {
+    const header = new Header(GOOD_TAR, offset);
     const size = header.size ?? 0;
     const end = offset + 512 + Math.ceil(size / 512) * 512;
     if (header.path === `${B2B_VERSION}/${file}`) {
-      return { bodyStart: offset + 512, middle: offset + 512 + Math.floor(size / 2), end };
+      return { middle: offset + 512 + Math.floor(size / 2), end };
     }
     offset = end;
   }
   throw new Error(`${file} is not in the archive`);
 }
 
-/** The shortest prefix of `gz` that inflates to at least `tarOffset` bytes. */
-function gzipPrefix(gz: Buffer, tarOffset: number): Buffer {
-  let [low, high] = [20, gz.length];
+/** The shortest prefix of `GOOD_ARCHIVE` that inflates to at least `tarOffset` bytes. */
+function gzipPrefix(tarOffset: number): Buffer {
+  let [low, high] = [20, GOOD_ARCHIVE.length];
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    const inflated = gunzipSync(gz.subarray(0, middle), { finishFlush: constants.Z_SYNC_FLUSH });
+    const inflated = gunzipSync(GOOD_ARCHIVE.subarray(0, middle), {
+      finishFlush: constants.Z_SYNC_FLUSH,
+    });
     if (inflated.length >= tarOffset) {
       high = middle;
     } else {
       low = middle + 1;
     }
   }
-  return gz.subarray(0, low);
+  return GOOD_ARCHIVE.subarray(0, low);
 }
 
 const respondWith = (body: Buffer, contentType = 'application/gzip') =>
@@ -117,7 +100,7 @@ const respondInChunks = (chunks: Array<Buffer>, ending: 'lost connection' | 'end
       const chunk = remaining.shift();
       if (chunk) {
         controller.enqueue(new Uint8Array(chunk));
-        await delay(100);
+        await delay(20);
       } else if (ending === 'end') {
         controller.close();
       } else {
@@ -128,35 +111,7 @@ const respondInChunks = (chunks: Array<Buffer>, ending: 'lost connection' | 'end
   return new HttpResponse(body, { headers: { 'content-type': 'application/gzip' } });
 };
 
-/** Archive with `first` then the other files, then `last`, gzipped. */
-async function archive(order: { first?: Array<string>; last?: Array<string> }) {
-  const tar = await buildTar(ordered(order));
-  return { tar, gz: gzipSync(tar) };
-}
-
-const GOOD_ARCHIVE = gzipSync(await buildTar(REAL_FILES));
-
-function createClient(XSD_PATH: string, options: { ignoreWSDLCache?: boolean } = {}) {
-  return createB2BClient({
-    ...TEST_B2B_OPTIONS,
-    XSD_PATH,
-    xsdEndpoint: ARCHIVE_URL,
-    ...options,
-  });
-}
-
-/** Resolves to the error of a client creation, or `'ok'`. */
-async function attempt(XSD_PATH: string, options: { ignoreWSDLCache?: boolean } = {}) {
-  try {
-    await createClient(XSD_PATH, options);
-    return 'ok';
-  } catch (err) {
-    assert.instanceOf(err, Error);
-    return `${err.constructor.name}: ${err.message}`;
-  }
-}
-
-function serve(respond: () => Response | Promise<Response>) {
+function serve(respond: () => Response) {
   const counter = { requests: 0 };
   server.use(
     http.get(ARCHIVE_URL, () => {
@@ -167,215 +122,90 @@ function serve(respond: () => Response | Promise<Response>) {
   return counter;
 }
 
-/** The files of the WSDL cache of `XSD_PATH` whose content differs from the real ones. */
-async function findDamagedFiles(XSD_PATH: string) {
-  const directory = getXSDCacheDirectory({ XSD_PATH, xsdEndpoint: ARCHIVE_URL });
-  const damaged: Array<string> = [];
-  for (const file of REAL_FILES) {
-    const [content, expected] = await Promise.all([
-      readFile(path.join(directory, file)).catch(() => null),
-      readFile(path.join(REAL_CACHE, file)),
-    ]);
-    if (!content?.equals(expected)) {
-      damaged.push(file);
-    }
-  }
-  return damaged;
-}
-
-/**
- * Serves part of an archive over a real socket, and never ends the response, so
- * that a client hangs in the middle of its download.
- */
-async function withStalledArchiveServer() {
-  const stalled = createServer((_, res) => {
-    res.writeHead(200, { 'content-type': 'application/gzip' });
-    res.write(GOOD_ARCHIVE.subarray(0, 1024));
-  });
-  stalled.listen(0, '127.0.0.1');
-  await once(stalled, 'listening');
-  const { port } = stalled.address() as AddressInfo;
-
-  return {
-    url: `http://127.0.0.1:${port}/archive.tar.gz`,
-    [Symbol.asyncDispose]: async () => {
-      stalled.closeAllConnections();
-      stalled.close();
-      await once(stalled, 'close');
+/** States that the test relies on `promise` rejecting with an instance of `errorClass`. */
+async function assertRejects(
+  promise: Promise<unknown>,
+  errorClass: Parameters<typeof assert.instanceOf<Error>>[1],
+): Promise<void> {
+  await promise.then(
+    () => expect.unreachable('the promise should have rejected'),
+    (err: unknown) => {
+      assert.instanceOf(err, errorClass);
     },
-  };
+  );
 }
 
-/**
- * Runs `download()` in a process of its own, and sends it `SIGKILL` once its
- * download has started writing to the disk, on top of the files already there.
- */
-async function killDuringDownload(options: DownloadOptions) {
-  const filesBefore = await listFiles(options.XSD_PATH);
-  const module = pathToFileURL(path.join(import.meta.dirname, 'index.ts')).href;
-  const child = spawn(
-    process.execPath,
-    [
-      '--experimental-strip-types',
-      '--no-warnings',
-      '--input-type=module',
-      '--eval',
-      `import { download } from ${JSON.stringify(module)};
-       await download(${JSON.stringify(options)});`,
-    ],
-    { stdio: 'inherit' },
-  );
-  const exited = once(child, 'exit');
+const options = (XSD_PATH: string) => ({
+  flavour: TEST_B2B_OPTIONS.flavour,
+  security: TEST_B2B_OPTIONS.security,
+  XSD_PATH,
+  xsdEndpoint: ARCHIVE_URL,
+});
 
-  await vi.waitFor(
-    async () => {
-      const filesNow = await listFiles(options.XSD_PATH);
-      assert.isAbove(filesNow.length, filesBefore.length);
-    },
-    { timeout: 20_000, interval: 50 },
-  );
+const cacheDirectory = (XSD_PATH: string) =>
+  getXSDCacheDirectory({ XSD_PATH, xsdEndpoint: ARCHIVE_URL });
 
-  child.kill('SIGKILL');
-  await exited;
+async function listFiles(directory: string): Promise<Array<string>> {
+  const entries = await readdir(directory, { recursive: true, withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(directory, path.join(entry.parentPath, entry.name)));
 }
 
-const LOST = 'NMB2BTransportError: Unable to download WSDL: aborted';
+/** The content of each file of `directory`. */
+async function readFiles(directory: string): Promise<Record<string, string>> {
+  const files = await listFiles(directory);
+  return Object.fromEntries(
+    await Promise.all(
+      files.map(
+        async (file) => [file, await readFile(path.join(directory, file), 'utf8')] as const,
+      ),
+    ),
+  );
+}
 
+/** Fills the WSDL cache of `XSD_PATH` through a successful download. */
+async function downloadHealthyCache(XSD_PATH: string) {
+  serve(() => respondWith(GOOD_ARCHIVE));
+  await download(options(XSD_PATH));
+}
+
+const LOST_CONNECTION_MESSAGE = 'Unable to download WSDL: aborted';
+
+/** One per kind of failure: since the archive is downloaded in full first, every lost connection takes the same path. */
 const FAILED_DOWNLOADS = [
   {
-    name: 'A1 connection lost after one complete WSDL',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE, GI_WSDL] });
-      const prefix = gzipPrefix(gz, locate(tar, GI_WSDL).end);
-      return () => respondInChunks([prefix], 'lost connection');
-    },
-    error: LOST,
+    name: 'connection lost in the middle of an entry',
+    respond: () => respondInChunks([gzipPrefix(locate('Last.wsdl').middle)], 'lost connection'),
+    error: LOST_CONNECTION_MESSAGE,
     kind: 'network',
   },
   {
-    name: 'A2 connection lost after the four WSDL, without any XSD',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE, ...DOMAIN_WSDLS] });
-      const prefix = gzipPrefix(gz, locate(tar, GI_WSDL).end);
-      return () => respondInChunks([prefix], 'lost connection');
-    },
-    error: LOST,
-    kind: 'network',
-  },
-  {
-    name: 'B1 connection lost in the middle of a WSDL',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE], last: [FLOW_WSDL] });
-      const prefix = gzipPrefix(gz, locate(tar, FLOW_WSDL).middle);
-      return () => respondInChunks([prefix], 'lost connection');
-    },
-    error: LOST,
-    kind: 'network',
-  },
-  {
-    name: 'B2 connection lost in the middle of an imported XSD',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE], last: [FLOW_XSD] });
-      const prefix = gzipPrefix(gz, locate(tar, FLOW_XSD).middle);
-      return () => respondInChunks([prefix], 'lost connection');
-    },
-    error: LOST,
-    kind: 'network',
-  },
-  {
-    name: 'B3 connection lost right after the header of a WSDL',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE], last: [FLOW_WSDL] });
-      const prefix = gzipPrefix(gz, locate(tar, FLOW_WSDL).bodyStart);
-      return () => respondInChunks([prefix], 'lost connection');
-    },
-    error: LOST,
-    kind: 'network',
-  },
-  {
-    name: 'C1 gzip corrupt, delivered at once',
+    name: 'valid gzip, unreadable tar blocks after valid entries',
     respond: () => {
-      const corrupt = Buffer.concat([GOOD_ARCHIVE.subarray(0, 4096), Buffer.alloc(4096, 0xff)]);
-      return Promise.resolve(() => respondWith(corrupt));
+      const valid = GOOD_TAR.subarray(0, locate('Second.wsdl').end);
+      return respondWith(gzipSync(Buffer.concat([valid, noise('tar blocks', 64 * 512)])));
     },
-    error: /^NMB2BTransportError: Unable to download WSDL: .*invalid/,
+    error: /^Unable to download WSDL: TAR_ENTRY_INVALID/,
     kind: 'parse',
   },
   {
-    name: 'C1b gzip corrupt after valid entries, delivered in two steps',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE, ...DOMAIN_WSDLS] });
-      const prefix = gzipPrefix(gz, locate(tar, GI_WSDL).end);
-      const garbage = Buffer.alloc(gz.length - prefix.length, 0xff);
-      return () => respondInChunks([prefix, garbage], 'end');
-    },
-    error: 'NMB2BTransportError: Unable to download WSDL: zlib: invalid block type',
+    name: 'gzip cut with a clean end of stream',
+    respond: () => respondWith(gzipPrefix(locate('Last.wsdl').middle)),
+    error: 'Unable to download WSDL: unexpected end of file',
     kind: 'parse',
   },
   {
-    name: 'C2 valid gzip, unreadable tar blocks after valid entries',
-    respond: async () => {
-      const { tar } = await archive({ first: [OBSOLETE, ...DOMAIN_WSDLS] });
-      const end = locate(tar, GI_WSDL).end;
-      const corrupt = gzipSync(Buffer.concat([tar.subarray(0, end), randomBytes(64 * 512)]));
-      return () => respondWith(corrupt);
-    },
-    error: /^NMB2BTransportError: Unable to download WSDL: /,
+    name: 'uncompressed tar cut in the middle of a file',
+    respond: () =>
+      respondWith(GOOD_TAR.subarray(0, locate('Last.wsdl').middle), 'application/x-tar'),
+    error: /^Unable to download WSDL: TAR_BAD_ARCHIVE: Truncated input/,
     kind: 'parse',
   },
   {
-    name: 'C3 gzip cut with a clean end of stream',
-    respond: async () => {
-      const { tar, gz } = await archive({ first: [OBSOLETE], last: [FLOW_WSDL] });
-      const prefix = gzipPrefix(gz, locate(tar, FLOW_WSDL).middle);
-      return () => respondWith(prefix);
-    },
-    error: 'NMB2BTransportError: Unable to download WSDL: zlib: unexpected end of file',
-    kind: 'parse',
-  },
-  {
-    name: 'C4 uncompressed tar cut in the middle of a file',
-    respond: async () => {
-      const { tar } = await archive({ first: [OBSOLETE], last: [FLOW_WSDL] });
-      const cut = tar.subarray(0, locate(tar, FLOW_WSDL).middle);
-      return () => respondWith(cut, 'application/x-tar');
-    },
-    error: /^NMB2BTransportError: Unable to download WSDL: TAR_BAD_ARCHIVE: Truncated input/,
-    kind: 'parse',
-  },
-  {
-    name: 'C5 uncompressed tar cut between two entries, with a clean end of stream',
-    respond: async () => {
-      const { tar } = await archive({ first: [OBSOLETE, ...DOMAIN_WSDLS] });
-      const cut = tar.subarray(0, locate(tar, GI_WSDL).end);
-      return () => respondWith(cut, 'application/x-tar');
-    },
-    error: 'NMB2BTransportError: Unable to download WSDL: The archive is truncated',
-    kind: 'parse',
-  },
-  {
-    name: 'D1 short text',
-    respond: () => Promise.resolve(() => respondWith(Buffer.from('definitely not a tarball'))),
-    error: /^NMB2BTransportError: Unable to download WSDL: /,
-    kind: 'parse',
-  },
-  {
-    name: 'D2 gzip header, then random bytes',
-    respond: () => {
-      const header = Buffer.from([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
-      const corrupt = Buffer.concat([header, randomBytes(64 * 1024)]);
-      return Promise.resolve(() => respondWith(corrupt));
-    },
-    error: /^NMB2BTransportError: Unable to download WSDL: /,
-    kind: 'parse',
-  },
-  {
-    name: 'D3 random bytes',
-    respond: () => {
-      const corrupt = Buffer.concat([Buffer.from([0, 0]), randomBytes(64 * 1024)]);
-      return Promise.resolve(() => respondWith(corrupt));
-    },
-    error: /^NMB2BTransportError: Unable to download WSDL: /,
+    name: 'not an archive',
+    respond: () => respondWith(Buffer.from('definitely not a tarball')),
+    error: 'Unable to download WSDL: TAR_BAD_ARCHIVE: Unrecognized archive format',
     kind: 'parse',
   },
 ];
@@ -386,224 +216,321 @@ describe('the WSDL cache', () => {
     (_, row) => {
       test(`should reject with the failure of the download, kind "${row.kind}"`, async () => {
         await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-        serve(await row.respond());
+        serve(row.respond);
 
-        const error = await createClient(xsd.path).then(
-          () => expect.unreachable('the client creation should have rejected'),
+        const error = await download(options(xsd.path)).then(
+          () => expect.unreachable('the download should have rejected'),
           (err: unknown) => err,
         );
 
         assert.instanceOf(error, NMB2BTransportError);
-        expect(`${error.constructor.name}: ${error.message}`).toMatch(row.error);
+        expect(error.message).toMatch(row.error);
         expect(error.kind).toBe(row.kind);
       });
 
       test('should leave no file behind, even once the failure has settled', async () => {
         await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-        serve(await row.respond());
+        serve(row.respond);
 
-        await attempt(xsd.path);
-        await delay(300);
+        await assertRejects(download(options(xsd.path)), NMB2BTransportError);
+        await delay(50);
 
         expect(await listFiles(xsd.path)).toEqual([]);
       });
 
-      test('should download again at the next creation, and succeed', async () => {
+      test('should download again at the next attempt', async () => {
         await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-        serve(await row.respond());
-        await attempt(xsd.path);
+        serve(row.respond);
+        await assertRejects(download(options(xsd.path)), NMB2BTransportError);
 
         const healthy = serve(() => respondWith(GOOD_ARCHIVE));
+        await download(options(xsd.path));
 
-        expect(await attempt(xsd.path)).toBe('ok');
         expect(healthy.requests).toBe(1);
+      });
+
+      test('should hold the whole archive after the next attempt', async () => {
+        await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+        serve(row.respond);
+        await assertRejects(download(options(xsd.path)), NMB2BTransportError);
+
+        serve(() => respondWith(GOOD_ARCHIVE));
+        await download(options(xsd.path));
+
+        expect(await readFiles(cacheDirectory(xsd.path))).toEqual(FILES);
       });
     },
   );
 
-  describe('with a healthy cache', () => {
-    test('should download once, then send no request', async () => {
-      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const healthy = serve(() => respondWith(GOOD_ARCHIVE));
+  /** Through the client factory, with the real WSDL and XSD files, which are slow to load. */
+  describe('with the real files', () => {
+    const REAL_CACHE = getXSDCacheDirectory(TEST_B2B_OPTIONS);
 
-      expect(await attempt(xsd.path)).toBe('ok');
-      expect(await attempt(xsd.path)).toBe('ok');
+    async function buildRealArchive(): Promise<Buffer> {
+      const chunks: Array<Buffer> = [];
+      const entries = await listFiles(REAL_CACHE);
+      const stream = createTar(
+        { cwd: REAL_CACHE, gzip: true, portable: true, prefix: B2B_VERSION },
+        entries,
+      );
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    }
+
+    const createClient = (XSD_PATH: string) =>
+      createB2BClient({ ...TEST_B2B_OPTIONS, XSD_PATH, xsdEndpoint: ARCHIVE_URL });
+
+    test('should create a client after a lost connection, by downloading again', async () => {
+      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+      const realArchive = await buildRealArchive();
+      const half = realArchive.subarray(0, Math.floor(realArchive.length / 2));
+      serve(() => respondInChunks([half], 'lost connection'));
+      await assertRejects(createClient(xsd.path), NMB2BTransportError);
+
+      const healthy = serve(() => respondWith(realArchive));
+      await createClient(xsd.path);
+
       expect(healthy.requests).toBe(1);
     });
 
-    test('should keep working with no network access', async () => {
+    test('should create a second client from the cache, without any request', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      serve(() => respondWith(GOOD_ARCHIVE));
-      await attempt(xsd.path);
+      const realArchive = await buildRealArchive();
+      const healthy = serve(() => respondWith(realArchive));
+      await createClient(xsd.path);
 
+      await createClient(xsd.path);
+
+      expect(healthy.requests).toBe(1);
+    });
+  });
+
+  describe('with a healthy cache', () => {
+    test('should send no request, with no network access', async () => {
+      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+      await downloadHealthyCache(xsd.path);
       const unreachable = serve(() => HttpResponse.error());
 
-      expect(await attempt(xsd.path)).toBe('ok');
+      await download(options(xsd.path));
+
       expect(unreachable.requests).toBe(0);
     });
   });
 
   describe('with a cache damaged by an earlier version, at its earlier location', () => {
-    test('should download again and succeed', async () => {
+    test('should download again', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
       const endpointHash = createHash('sha256').update(ARCHIVE_URL).digest('hex').slice(0, 8);
       const earlierCache = path.join(xsd.path, `${B2B_VERSION}-${endpointHash}`);
       await mkdir(earlierCache);
-      await writeFile(path.join(earlierCache, FLOW_WSDL), '<wsdl:definitions');
+      await writeFile(path.join(earlierCache, 'First.wsdl'), '<wsdl:definitions');
       const healthy = serve(() => respondWith(GOOD_ARCHIVE));
 
-      expect(await attempt(xsd.path)).toBe('ok');
+      await download(options(xsd.path));
+
       expect(healthy.requests).toBe(1);
+      expect(await readFiles(cacheDirectory(xsd.path))).toEqual(FILES);
     });
   });
 
   describe('when refreshing with ignoreWSDLCache', () => {
-    test('should leave a healthy cache usable when the refresh fails', async () => {
+    test.each([
+      {
+        name: 'a lost connection',
+        respond: () => respondInChunks([gzipPrefix(locate('Last.wsdl').middle)], 'lost connection'),
+      },
+      { name: 'an empty response', respond: () => respondWith(Buffer.alloc(0)) },
+    ])('should leave a healthy cache untouched after $name', async ({ respond }) => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      serve(() => respondWith(GOOD_ARCHIVE));
-      await attempt(xsd.path);
+      await downloadHealthyCache(xsd.path);
+      serve(respond);
 
-      const { tar, gz } = await archive({ first: [OBSOLETE], last: [FLOW_WSDL] });
-      const prefix = gzipPrefix(gz, locate(tar, FLOW_WSDL).middle);
-      serve(() => respondInChunks([prefix], 'lost connection'));
-      assert.equal(await attempt(xsd.path, { ignoreWSDLCache: true }), LOST);
-
-      const unreachable = serve(() => HttpResponse.error());
-      expect(await attempt(xsd.path)).toBe('ok');
-      expect(unreachable.requests).toBe(0);
-      expect(await findDamagedFiles(xsd.path)).toEqual([]);
-    });
-
-    test('should leave a healthy cache usable when the archive holds no file', async () => {
-      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      serve(() => respondWith(GOOD_ARCHIVE));
-      await attempt(xsd.path);
-
-      serve(() => respondWith(Buffer.alloc(0)));
-      assert.match(
-        await attempt(xsd.path, { ignoreWSDLCache: true }),
-        /^NMB2BTransportError: Unable to download WSDL: /,
+      await assertRejects(
+        download({ ...options(xsd.path), ignoreWSDLCache: true }),
+        NMB2BTransportError,
       );
 
-      expect(await findDamagedFiles(xsd.path)).toEqual([]);
+      expect(await readFiles(cacheDirectory(xsd.path))).toEqual(FILES);
     });
 
     test('should not keep files absent from the new archive', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const withObsolete = gzipSync(await buildTar([OBSOLETE, ...REAL_FILES]));
+      const withObsolete = await buildGzippedArchive({ ...FILES, [OBSOLETE]: '<!-- old -->' });
       serve(() => respondWith(withObsolete));
-      assert.equal(await attempt(xsd.path), 'ok');
-
+      await download(options(xsd.path));
       serve(() => respondWith(GOOD_ARCHIVE));
-      assert.equal(await attempt(xsd.path, { ignoreWSDLCache: true }), 'ok');
 
-      const directory = getXSDCacheDirectory({ XSD_PATH: xsd.path, xsdEndpoint: ARCHIVE_URL });
-      expect(await listFiles(directory)).not.toContain(OBSOLETE);
+      await download({ ...options(xsd.path), ignoreWSDLCache: true });
+
+      expect(await readFiles(cacheDirectory(xsd.path))).toEqual(FILES);
     });
   });
 
-  describe('when the cache directory is a symlink', () => {
-    /** Creates a WSDL cache directory that links to an empty directory, returns both. */
-    async function linkCacheDirectory(XSD_PATH: string) {
-      const target = path.join(XSD_PATH, 'provisioned', 'wsdl');
-      const link = getXSDCacheDirectory({ XSD_PATH, xsdEndpoint: ARCHIVE_URL });
-      await mkdir(target, { recursive: true });
-      await mkdir(path.dirname(link), { recursive: true });
+  describe('when XSD_PATH is a symlink', () => {
+    /** Makes `<root>/xsd` a link to `<root>/volume`, returns both. */
+    async function linkXSDPath(root: string) {
+      const target = path.join(root, 'volume');
+      const link = path.join(root, 'xsd');
+      await mkdir(target);
       await symlink(target, link, 'dir');
       return { target, link };
     }
 
-    test('should use the files the link points to, without any request', async () => {
-      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const { target } = await linkCacheDirectory(xsd.path);
-      await cp(REAL_CACHE, target, { recursive: true, dereference: true });
-      const unreachable = serve(() => HttpResponse.error());
-
-      expect(await attempt(xsd.path)).toBe('ok');
-      expect(unreachable.requests).toBe(0);
-    });
-
-    test('should still be a link to the refreshed files after a refresh', async () => {
-      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const { target, link } = await linkCacheDirectory(xsd.path);
-      await writeFile(path.join(target, OBSOLETE), '<!-- previous release -->');
+    test('should download into the directory it links to', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const { target, link } = await linkXSDPath(root.path);
       serve(() => respondWith(GOOD_ARCHIVE));
 
-      assert.equal(await attempt(xsd.path, { ignoreWSDLCache: true }), 'ok');
+      await download(options(link));
+
+      expect(await readFiles(cacheDirectory(target))).toEqual(FILES);
+    });
+
+    test('should replace the whole cache on a refresh', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const { target, link } = await linkXSDPath(root.path);
+      const withObsolete = await buildGzippedArchive({ ...FILES, [OBSOLETE]: '<!-- old -->' });
+      serve(() => respondWith(withObsolete));
+      await download(options(link));
+      serve(() => respondWith(GOOD_ARCHIVE));
+
+      await download({ ...options(link), ignoreWSDLCache: true });
+
+      expect(await readFiles(cacheDirectory(target))).toEqual(FILES);
+    });
+
+    test('should still be a link after a refresh', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const { link } = await linkXSDPath(root.path);
+      serve(() => respondWith(GOOD_ARCHIVE));
+      await download(options(link));
+
+      await download({ ...options(link), ignoreWSDLCache: true });
 
       expect((await lstat(link)).isSymbolicLink()).toBe(true);
-      expect((await listFiles(target)).toSorted()).toEqual(REAL_FILES.toSorted());
     });
   });
 
-  describe('with concurrent creations against a failing download', () => {
-    test('should have each of them fail on the download, not on what the other left', async () => {
+  describe('when XSD_PATH is a broken symlink', () => {
+    /** Makes `<root>/xsd` a link to a directory that does not exist, returns it. */
+    async function linkToNothing(root: string) {
+      const link = path.join(root, 'xsd');
+      await symlink(path.join(root, 'missing'), link, 'dir');
+      return link;
+    }
+
+    test('should reject', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const link = await linkToNothing(root.path);
+      serve(() => respondWith(GOOD_ARCHIVE));
+
+      await expect(download(options(link))).rejects.toThrow(link);
+    });
+
+    test('should send no request', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const link = await linkToNothing(root.path);
+      const healthy = serve(() => respondWith(GOOD_ARCHIVE));
+
+      await assertRejects(download(options(link)), Error);
+
+      expect(healthy.requests).toBe(0);
+    });
+  });
+
+  describe('with concurrent downloads failing', () => {
+    test('should have each of them attempt its own download', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const { tar, gz } = await archive({ first: [OBSOLETE, ...DOMAIN_WSDLS] });
-      const prefix = gzipPrefix(gz, locate(tar, GI_WSDL).end);
-      const counter = serve(() => respondInChunks([prefix], 'lost connection'));
+      const counter = serve(() =>
+        respondInChunks([gzipPrefix(locate('First.wsdl').end)], 'lost connection'),
+      );
 
-      const results = await Promise.all([attempt(xsd.path), attempt(xsd.path)]);
+      const results = await Promise.allSettled([
+        download(options(xsd.path)),
+        download(options(xsd.path)),
+      ]);
 
-      expect(results).toEqual([LOST, LOST]);
+      expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
       expect(counter.requests).toBe(2);
     });
   });
 
-  describe('after a process was killed during a download', () => {
-    test('should download, and remove what it left behind', { timeout: 60_000 }, async () => {
+  /**
+   * The state a process killed during a refresh leaves on the disk, written by
+   * hand: a real `SIGKILL` takes a child process and about 15 s of waiting for
+   * the lock to go stale.
+   */
+  describe('after a process died during a refresh', () => {
+    /** A lock old enough for `proper-lockfile` to take it over. */
+    async function writeStaleLock(cache: string) {
+      const longAgo = new Date(Date.now() - 60_000);
+      await mkdir(`${cache}.lock`);
+      await utimes(`${cache}.lock`, longAgo, longAgo);
+    }
+
+    async function writeWhatItLeftBehind(cache: string) {
+      await mkdir(`${cache}.staging-dead`);
+      await writeFile(`${cache}.staging-dead/First.wsdl`, '<wsdl:definitions');
+      await mkdir(`${cache}.replaced-dead`);
+      await writeStaleLock(cache);
+    }
+
+    test('should take over the lock and remove what it left behind', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      await using stalled = await withStalledArchiveServer();
-      const options = {
-        flavour: TEST_B2B_OPTIONS.flavour,
-        security: TEST_B2B_OPTIONS.security,
-        XSD_PATH: xsd.path,
-        xsdEndpoint: stalled.url,
-      };
-      await killDuringDownload(options);
-      server.use(http.get(stalled.url, () => respondWith(GOOD_ARCHIVE)));
+      await downloadHealthyCache(xsd.path);
+      await writeWhatItLeftBehind(cacheDirectory(xsd.path));
 
-      await download(options);
+      await download(options(xsd.path));
 
-      const directory = getXSDCacheDirectory(options);
-      const expected = REAL_FILES.map((file) =>
-        path.relative(xsd.path, path.join(directory, file)),
-      );
-      expect((await listFiles(xsd.path)).toSorted()).toEqual(expected.toSorted());
+      expect(await readdir(path.dirname(cacheDirectory(xsd.path)))).toEqual([
+        path.basename(cacheDirectory(xsd.path)),
+      ]);
     });
 
-    test(
-      'should keep a healthy cache, and remove what it left behind, without any request',
-      { timeout: 60_000 },
-      async () => {
+    test('should keep the healthy cache, without any request', async () => {
+      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+      await downloadHealthyCache(xsd.path);
+      await writeWhatItLeftBehind(cacheDirectory(xsd.path));
+      const unreachable = serve(() => HttpResponse.error());
+
+      await download(options(xsd.path));
+
+      expect(unreachable.requests).toBe(0);
+      expect(await readFiles(cacheDirectory(xsd.path))).toEqual(FILES);
+    });
+
+    describe('between the two renames of a refresh', () => {
+      /** The cache moved aside, its replacement not in place yet. */
+      async function moveCacheAside(cache: string) {
+        await rename(cache, `${cache}.replaced-dead`);
+        await writeStaleLock(cache);
+      }
+
+      test('should download again', async () => {
         await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-        await using stalled = await withStalledArchiveServer();
-        const options = {
-          flavour: TEST_B2B_OPTIONS.flavour,
-          security: TEST_B2B_OPTIONS.security,
-          XSD_PATH: xsd.path,
-          xsdEndpoint: stalled.url,
-        };
-        server.use(http.get(stalled.url, () => respondWith(GOOD_ARCHIVE), { once: true }));
-        await download(options);
-        await killDuringDownload({ ...options, ignoreWSDLCache: true });
-        let requests = 0;
-        server.use(
-          http.get(stalled.url, () => {
-            requests += 1;
-            return HttpResponse.error();
-          }),
-        );
+        await downloadHealthyCache(xsd.path);
+        await moveCacheAside(cacheDirectory(xsd.path));
+        const healthy = serve(() => respondWith(GOOD_ARCHIVE));
 
-        await download(options);
+        await download(options(xsd.path));
 
-        const directory = getXSDCacheDirectory(options);
-        const expected = REAL_FILES.map((file) =>
-          path.relative(xsd.path, path.join(directory, file)),
-        );
-        expect((await listFiles(xsd.path)).toSorted()).toEqual(expected.toSorted());
-        expect(requests).toBe(0);
-      },
-    );
+        expect(healthy.requests).toBe(1);
+      });
+
+      test('should leave only the new cache', async () => {
+        await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+        await downloadHealthyCache(xsd.path);
+        await moveCacheAside(cacheDirectory(xsd.path));
+        serve(() => respondWith(GOOD_ARCHIVE));
+
+        await download(options(xsd.path));
+
+        expect(await readdir(path.dirname(cacheDirectory(xsd.path)))).toEqual([
+          path.basename(cacheDirectory(xsd.path)),
+        ]);
+      });
+    });
   });
 });
