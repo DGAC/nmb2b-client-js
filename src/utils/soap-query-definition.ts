@@ -15,7 +15,7 @@ import { assertOkReply, injectSendTime, type WithInjectedSendTime } from './inte
 import { NMB2BError } from './NMB2BError.ts';
 import { sanitizeError } from './sanitizeError.ts';
 import { prepareSerializer } from './transformers/serializer.ts';
-import { getServiceWSDLFilePath } from './xsd/paths.ts';
+import { getServiceWSDLFilePath, getXSDCacheDirectory } from './xsd/paths.ts';
 
 export type SoapQueryDefinition<TInput extends B2BRequest, TResult extends Reply> = {
   /**
@@ -71,13 +71,44 @@ export async function createSoapService<TDefinitions extends ServiceDefinition>(
 
   const security = prepareSecurity(config);
 
-  const client = await createClientAsync(WSDL, { customDeserializer });
+  const client = await createClientAsync(WSDL, { customDeserializer }).catch((err: unknown) => {
+    throw wsdlCacheError(err, { serviceName, config });
+  });
+
   client.setSecurity(security);
+  // Before the query functions are built: `setEndpoint` recreates the methods
+  // of the client.
   if (config.endpoint) {
     client.setEndpoint(getSoapEndpoint(config));
   }
 
-  return createSoapServiceFromSoapClient({ config, client, queryDefinitions });
+  // Building the query functions also depends on the WSDL cache: they are built
+  // from the schemas read from it. A truncated XSD can parse without error, and
+  // the missing types then only show here ("Could not find serializer").
+  try {
+    return createSoapServiceFromSoapClient({ config, client, queryDefinitions });
+  } catch (err: unknown) {
+    throw wsdlCacheError(err, { serviceName, config });
+  }
+}
+
+/**
+ * A service that cannot be loaded from the WSDL cache: the cache may be
+ * incomplete, or a query definition may be wrong, which looks the same.
+ * Thrown without `cause` (ADR 0002).
+ */
+function wsdlCacheError(
+  err: unknown,
+  { serviceName, config }: { serviceName: string; config: Config },
+): Error {
+  const directory = getXSDCacheDirectory(config);
+  const original = err instanceof Error ? err.message : String(err);
+
+  return new Error(
+    `Could not load ${serviceName} from the WSDL cache: ${original}\n` +
+      `The WSDL cache in ${directory} may be incomplete. ` +
+      'To refresh it, delete this directory, or create the client with `ignoreWSDLCache: true`.',
+  );
 }
 
 export function createSoapServiceFromSoapClient<TDefinitions extends ServiceDefinition>({

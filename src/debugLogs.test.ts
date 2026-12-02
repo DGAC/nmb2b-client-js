@@ -73,7 +73,7 @@ test('debug logs never contain credentials of configured URLs', async () => {
     () => expect.unreachable('the archive holds no WSDL to build clients from'),
     (err: unknown) => {
       assert.instanceOf(err, Error);
-      assert('code' in err && err.code === 'ENOENT');
+      assert.match(err.message, /ENOENT/);
       assert.include(err.message, xsd.path);
     },
   );

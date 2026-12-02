@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
+  cp,
   lstat,
   mkdir,
   readdir,
   readFile,
   rename,
   symlink,
+  rm,
   utimes,
   writeFile,
 } from 'node:fs/promises';
@@ -21,9 +23,9 @@ import { createMockArchive } from '../../../tests/utils.ts';
 import { server } from '../../../tests/utils/msw.ts';
 import { withTempDirectory } from '../../../tests/utils/withTempDirectory.ts';
 import { B2B_VERSION } from '../../constants.ts';
-import { createB2BClient, NMB2BTransportError } from '../../index.ts';
+import { createB2BClient, createFlowClient, NMB2BTransportError } from '../../index.ts';
 import { download } from './index.ts';
-import { getXSDCacheDirectory } from './paths.ts';
+import { getServiceWSDLFilePath, getXSDCacheDirectory } from './paths.ts';
 
 const ARCHIVE_URL = 'https://fake-b2b.test/wsdl/archive.tar.gz';
 
@@ -120,6 +122,14 @@ function serve(respond: () => Response) {
     }),
   );
   return counter;
+}
+
+/** What `promise` rejects with, failing the test if it resolves. */
+function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => expect.unreachable('the promise should have rejected'),
+    (err: unknown) => err,
+  );
 }
 
 /** States that the test relies on `promise` rejecting with an instance of `errorClass`. */
@@ -266,11 +276,13 @@ describe('the WSDL cache', () => {
   describe('with the real files', () => {
     const REAL_CACHE = getXSDCacheDirectory(TEST_B2B_OPTIONS);
 
-    async function buildRealArchive(): Promise<Buffer> {
+    type Change = (directory: string) => Promise<void>;
+
+    async function tarDirectory(directory: string): Promise<Buffer> {
       const chunks: Array<Buffer> = [];
-      const entries = await listFiles(REAL_CACHE);
+      const entries = await listFiles(directory);
       const stream = createTar(
-        { cwd: REAL_CACHE, gzip: true, portable: true, prefix: B2B_VERSION },
+        { cwd: directory, gzip: true, portable: true, prefix: B2B_VERSION },
         entries,
       );
       for await (const chunk of stream) {
@@ -279,12 +291,39 @@ describe('the WSDL cache', () => {
       return Buffer.concat(chunks);
     }
 
+    async function buildRealArchive(change?: Change): Promise<Buffer> {
+      if (!change) {
+        return tarDirectory(REAL_CACHE);
+      }
+      await using copy = await withTempDirectory('b2b-client-test-archive-');
+      await cp(REAL_CACHE, copy.path, { recursive: true, dereference: true });
+      await change(copy.path);
+      // Awaited, so that the copy is removed only once it is archived.
+      return await tarDirectory(copy.path);
+    }
+
+    const builtArchives = new Map<Change | undefined, Promise<Buffer>>();
+
+    /**
+     * The real files, as NM serves them, after `change` is applied to a copy of
+     * them. Built once per `change`, since building is slow: tests never modify
+     * the archive.
+     */
+    function getRealArchive(change?: Change): Promise<Buffer> {
+      let archive = builtArchives.get(change);
+      if (!archive) {
+        archive = buildRealArchive(change);
+        builtArchives.set(change, archive);
+      }
+      return archive;
+    }
+
     const createClient = (XSD_PATH: string) =>
       createB2BClient({ ...TEST_B2B_OPTIONS, XSD_PATH, xsdEndpoint: ARCHIVE_URL });
 
     test('should create a client after a lost connection, by downloading again', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const realArchive = await buildRealArchive();
+      const realArchive = await getRealArchive();
       const half = realArchive.subarray(0, Math.floor(realArchive.length / 2));
       serve(() => respondInChunks([half], 'lost connection'));
       await assertRejects(createClient(xsd.path), NMB2BTransportError);
@@ -297,13 +336,114 @@ describe('the WSDL cache', () => {
 
     test('should create a second client from the cache, without any request', async () => {
       await using xsd = await withTempDirectory('b2b-client-test-xsd-');
-      const realArchive = await buildRealArchive();
+      const realArchive = await getRealArchive();
       const healthy = serve(() => respondWith(realArchive));
       await createClient(xsd.path);
 
       await createClient(xsd.path);
 
       expect(healthy.requests).toBe(1);
+    });
+
+    const createFlow = (XSD_PATH: string, extra: { ignoreWSDLCache?: boolean } = {}) =>
+      createFlowClient({ ...TEST_B2B_OPTIONS, XSD_PATH, xsdEndpoint: ARCHIVE_URL, ...extra });
+
+    const FLOW_WSDL = path.basename(
+      getServiceWSDLFilePath({ ...TEST_B2B_OPTIONS, service: 'FlowServices' }),
+    );
+    const FLOW_XSD = `FlowServices_${B2B_VERSION}.xsd`;
+
+    const removeFlowWSDL: Change = (directory) => rm(path.join(directory, FLOW_WSDL));
+
+    /** Archives valid for `tar`, but incomplete on the NM side. */
+    const INCOMPLETE_ARCHIVES = [
+      {
+        name: 'the WSDL of the service missing',
+        change: removeFlowWSDL,
+        original: /ENOENT/,
+      },
+      {
+        name: 'an imported XSD missing',
+        change: (directory: string) => rm(path.join(directory, FLOW_XSD)),
+        original: /ENOENT/,
+      },
+      {
+        name: 'an imported XSD truncated',
+        change: async (directory: string) => {
+          const file = path.join(directory, FLOW_XSD);
+          const content = await readFile(file);
+          await writeFile(file, content.subarray(0, Math.floor(content.length / 2)));
+        },
+        original: /Could not find serializer/,
+      },
+    ];
+
+    describe.each(
+      INCOMPLETE_ARCHIVES.map((row) => [`with an archive with ${row.name}`, row] as const),
+    )('%s', (_, row) => {
+      async function failToCreate() {
+        await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+        const incomplete = await getRealArchive(row.change);
+        serve(() => respondWith(incomplete));
+        const error = await rejectionOf(createFlow(xsd.path));
+        assert.instanceOf(error, Error);
+        return { error, directory: cacheDirectory(xsd.path) };
+      }
+
+      test('should keep the original message', async () => {
+        const { error } = await failToCreate();
+
+        expect(error.message).toMatch(row.original);
+      });
+
+      test('should name the WSDL cache directory', async () => {
+        const { error, directory } = await failToCreate();
+
+        expect(error.message).toContain(directory);
+      });
+
+      test('should say the cache may be incomplete, and how to refresh it', async () => {
+        const { error } = await failToCreate();
+
+        expect(error.message).toMatch(/may be incomplete/);
+        expect(error.message).toContain('ignoreWSDLCache');
+      });
+
+      test('should not be a transport error', async () => {
+        const { error } = await failToCreate();
+
+        expect(error).not.toBeInstanceOf(NMB2BTransportError);
+      });
+
+      test('should have no cause', async () => {
+        const { error } = await failToCreate();
+
+        expect(error).not.toHaveProperty('cause');
+      });
+    });
+
+    /** The truncated case is left out: `soap` keeps the parsed WSDL in memory, recovering takes a new process. */
+    test('should recover with ignoreWSDLCache, by downloading once', async () => {
+      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+      const incomplete = await getRealArchive(removeFlowWSDL);
+      serve(() => respondWith(incomplete));
+      await assertRejects(createFlow(xsd.path), Error);
+      const complete = await getRealArchive();
+      const healthy = serve(() => respondWith(complete));
+
+      await createFlow(xsd.path, { ignoreWSDLCache: true });
+
+      expect(healthy.requests).toBe(1);
+    });
+
+    test('should keep the error of refused credentials', async () => {
+      await using xsd = await withTempDirectory('b2b-client-test-xsd-');
+      serve(() => new HttpResponse('Unauthorized', { status: 401 }));
+
+      const error = await rejectionOf(createFlow(xsd.path));
+
+      expect(error).toBeInstanceOf(NMB2BTransportError);
+      expect(error).toHaveProperty('httpStatus', 401);
     });
   });
 
@@ -421,12 +561,14 @@ describe('the WSDL cache', () => {
       return link;
     }
 
-    test('should reject', async () => {
+    test('should reject, saying that XSD_PATH points to a missing target', async () => {
       await using root = await withTempDirectory('b2b-client-test-xsd-');
       const link = await linkToNothing(root.path);
       serve(() => respondWith(GOOD_ARCHIVE));
 
-      await expect(download(options(link))).rejects.toThrow(link);
+      await expect(download(options(link))).rejects.toThrow(
+        `XSD_PATH ${link} is a symlink to a missing target: ${path.join(root.path, 'missing')}`,
+      );
     });
 
     test('should send no request', async () => {
@@ -437,6 +579,29 @@ describe('the WSDL cache', () => {
       await assertRejects(download(options(link)), Error);
 
       expect(healthy.requests).toBe(0);
+    });
+  });
+
+  describe('when XSD_PATH does not exist', () => {
+    test('should create it and download into it', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const XSD_PATH = path.join(root.path, 'xsd');
+      serve(() => respondWith(GOOD_ARCHIVE));
+
+      await download(options(XSD_PATH));
+
+      expect(await readFiles(cacheDirectory(XSD_PATH))).toEqual(FILES);
+    });
+  });
+
+  describe('when XSD_PATH is a symlink to itself', () => {
+    test('should reject with the error of the loop, not as a missing target', async () => {
+      await using root = await withTempDirectory('b2b-client-test-xsd-');
+      const link = path.join(root.path, 'xsd');
+      await symlink(link, link, 'dir');
+      serve(() => respondWith(GOOD_ARCHIVE));
+
+      await expect(download(options(link))).rejects.toThrow(/^ELOOP/);
     });
   });
 

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readlink, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import lockfile from 'proper-lockfile';
@@ -67,6 +67,35 @@ async function publish(stagingDir: string, cacheDir: string): Promise<void> {
   await rm(replacedDir, { recursive: true, force: true });
 }
 
+/**
+ * Rejects when `XSD_PATH` is a symlink to a missing target: the library does not
+ * create the target, which may be a volume that is not mounted.
+ */
+async function assertXSDPathTargetExists(XSD_PATH: string): Promise<void> {
+  try {
+    await stat(XSD_PATH);
+    return;
+  } catch (err: unknown) {
+    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
+      throw err;
+    }
+  }
+
+  // `XSD_PATH` cannot be followed: either it is absent, and `download` creates
+  // it, or it is a symlink to a missing target. `stat` already rejected any
+  // other failure, so `lstat` only fails when `XSD_PATH` is absent.
+  const isLink = await lstat(XSD_PATH).then(
+    (stats) => stats.isSymbolicLink(),
+    () => false,
+  );
+  if (!isLink) {
+    return;
+  }
+
+  const target = path.resolve(path.dirname(XSD_PATH), await readlink(XSD_PATH));
+  throw new Error(`XSD_PATH ${XSD_PATH} is a symlink to a missing target: ${target}`);
+}
+
 export type DownloadOptions = Pick<Config, 'flavour' | 'security' | 'XSD_PATH'> &
   Partial<Pick<Config, 'xsdEndpoint' | 'ignoreWSDLCache'>>;
 
@@ -76,6 +105,8 @@ export type DownloadOptions = Pick<Config, 'flavour' | 'security' | 'XSD_PATH'> 
  * supported.
  */
 export async function download(config: DownloadOptions): Promise<void> {
+  await assertXSDPathTargetExists(config.XSD_PATH);
+
   const outputDir = getXSDCacheDirectory(config);
 
   if (!(await dirExists(outputDir))) {
