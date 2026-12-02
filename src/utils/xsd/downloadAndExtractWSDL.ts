@@ -19,6 +19,11 @@ const debug = createDebugLogger('wsdl-downloader');
  */
 export const MAX_WSDL_ARCHIVE_SIZE = 50 * 1024 * 1024;
 
+/**
+ * Downloads the WSDL archive and extracts it into `outputDir`, an existing
+ * directory. On a failure, `outputDir` may hold some of the files: it is up to
+ * the caller not to use it.
+ */
 export async function downloadAndExtractWSDL(
   url: string,
   {
@@ -93,9 +98,12 @@ export async function downloadAndExtractWSDL(
     throw sanitizeError(err, { kind: 'network', url, messagePrefix });
   });
 
-  await extract({ input: archive, cwd: outputDir, strip: 1 }).catch((err: unknown) => {
-    throw sanitizeError(err, { kind: 'parse', url, messagePrefix });
-  });
+  // `strict`: an archive tar warns about is a failed download.
+  await extract({ input: archive, cwd: outputDir, strip: 1, strict: true }).catch(
+    (err: unknown) => {
+      throw sanitizeError(err, { kind: 'parse', url, messagePrefix });
+    },
+  );
 
   debug('Downloaded and extracted WSDL files');
 }

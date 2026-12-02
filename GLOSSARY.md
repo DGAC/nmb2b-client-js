@@ -11,8 +11,14 @@ NM processed the request and returned a reply whose status is not `OK` (`NMB2BEr
 _Avoid_: B2B error, NM error
 
 **Transport error**:
-No usable B2B reply was obtained: network failure, HTTP error status, unreadable response or SOAP fault, on a query or while loading the WSDL (`NMB2BTransportError`).
+No usable B2B reply was obtained: network failure, HTTP error status, unreadable response or SOAP fault, on a query or while downloading the WSDL (`NMB2BTransportError`).
 _Avoid_: Network error (it is one `kind` of transport error), HTTP error, SOAP error
+
+### WSDL cache
+
+**WSDL cache**:
+The WSDL and XSD files of one B2B version and one download endpoint, kept on disk and read at client creation.
+_Avoid_: WSDL folder
 
 ### Test fixtures
 
