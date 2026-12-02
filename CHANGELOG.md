@@ -1,5 +1,13 @@
 # @dgac/nmb2b-client
 
+## 3.2.1
+
+### Patch Changes
+
+- [#436](https://github.com/DGAC/nmb2b-client-js/pull/436) [`5ef87ea`](https://github.com/DGAC/nmb2b-client-js/commit/5ef87ea20a00410676d200fcbccd7ac3740d8b76) Thanks [@kouak](https://github.com/kouak)! - When a client creation cannot load a service from the WSDL cache, or `XSD_PATH` is a symlink to a missing target, the error now says so and how to refresh the cache.
+
+- [#433](https://github.com/DGAC/nmb2b-client-js/pull/433) [`755f536`](https://github.com/DGAC/nmb2b-client-js/commit/755f536067fd01392b515154d7e871c4706ade1d) Thanks [@kouak](https://github.com/kouak)! - A failed or interrupted WSDL download no longer leaves a damaged WSDL cache, nor alters an existing one: the next client creation downloads again. An archive `tar` warns about now fails with a parse `NMB2BTransportError`. The cache moves to `<XSD_PATH>/v2/`, so it is downloaded once more after the upgrade; earlier caches are ignored and can be deleted.
+
 ## 3.2.0
 
 ### Minor Changes
