@@ -220,7 +220,7 @@ importers:
         version: 3.51.0
       msw:
         specifier: ^3.0.5
-        version: 3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
+        version: 3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
       oxfmt:
         specifier: ^0.78.0
         version: 0.78.0
@@ -241,7 +241,7 @@ importers:
         version: 7.0.2
       vitest:
         specifier: ^5.1.0
-        version: 5.1.0(@types/node@22.20.5)(@vitest/coverage-v8@5.1.0)(msw@3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
+        version: 5.1.0(@types/node@22.20.5)(@vitest/coverage-v8@5.1.0)(msw@3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
 
 packages:
 
@@ -412,8 +412,8 @@ packages:
     resolution: {integrity: sha512-6QEf6yqFbETdwGITKq57aYoPfX/3K8XFNwsAlx0C1M7o8cb79sv1M3w+tWuWvIcSbNqrLF7OD7YpZMVVz335hQ==}
     engines: {node: '>=20.0.0'}
 
-  '@msw/url@0.1.2':
-    resolution: {integrity: sha512-DdeBLQxQ+ZrtmwEmaj7GQ7lbzPCgbbbyAqOz/I4ulo68hwBpfdNvQJ5bmihJUkAAKOeCmqCIG3OFZGosqFN4mA==}
+  '@msw/url@0.1.3':
+    resolution: {integrity: sha512-IvN0kCVRFtr12gBS3Nk8PRqjWjE/80ydze2DNQ0Z74ZjnMDWibVoaYFqGv9vR2LoiUfcVgEVaBWLFyp15M5YJg==}
 
   '@mswjs/interceptors@0.45.12':
     resolution: {integrity: sha512-LLttQ/SSmseGFD/sNiHv9q34hd4gmPLN9uQdIIsU/V/o2AgTJm3dWoKHA4KTj0BzAans6CoEmpHYmp80yp69VA==}
@@ -1520,8 +1520,8 @@ packages:
   ms@2.1.3:
     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
 
-  msw@3.0.5:
-    resolution: {integrity: sha512-RkzyWIaG+T2jYf9KOUrNOZuXl4sCpz35m13nVlt1ACFQhl/WjHU9zKMwlrR/6NatgKjL5U84UmVXOz9/+mvGsw==}
+  msw@3.0.8:
+    resolution: {integrity: sha512-impdVoyKxfwDM1v9gr9wAsAPYbPgt+xv58pHduptDEA6pPERX8bNRqEyvv+7CWObpqVDUg2PWeitdvj7Xk22Fw==}
     engines: {node: '>=22.12.0'}
     hasBin: true
     peerDependencies:
@@ -2165,7 +2165,7 @@ snapshots:
       tinyglobby: 0.2.17
       yaml: 2.9.1
 
-  '@msw/url@0.1.2': {}
+  '@msw/url@0.1.3': {}
 
   '@mswjs/interceptors@0.45.12':
     dependencies:
@@ -2548,7 +2548,7 @@ snapshots:
       obug: 3.0.0
       std-env: 4.3.0
       tinyrainbow: 3.2.0
-      vitest: 5.1.0(@types/node@22.20.5)(@vitest/coverage-v8@5.1.0)(msw@3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
+      vitest: 5.1.0(@types/node@22.20.5)(@vitest/coverage-v8@5.1.0)(msw@3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
 
   '@vitest/istanbul-lib-coverage@2.1.0': {}
 
@@ -2556,14 +2556,14 @@ snapshots:
     dependencies:
       '@vitest/istanbul-lib-coverage': 2.1.0
 
-  '@vitest/mocker@5.1.0(msw@3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))':
+  '@vitest/mocker@5.1.0(msw@3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@vitest/spy': 5.1.0
       estree-walker: 3.0.3
       magic-string: 1.4.3
     optionalDependencies:
-      msw: 3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
+      msw: 3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
       vite: 8.3.5(@types/node@22.20.5)(yaml@2.9.1)
 
   '@vitest/spy@5.1.0': {}
@@ -2905,10 +2905,10 @@ snapshots:
 
   ms@2.1.3: {}
 
-  msw@3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)):
+  msw@3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)):
     dependencies:
       '@inquirer/confirm': 6.3.4(@types/node@22.20.5)
-      '@msw/url': 0.1.2
+      '@msw/url': 0.1.3
       '@mswjs/interceptors': 0.45.12
       cookie: 2.0.1
       headers-polyfill: 5.0.1
@@ -3240,10 +3240,10 @@ snapshots:
       fsevents: 2.3.3
       yaml: 2.9.1
 
-  vitest@5.1.0(@types/node@22.20.5)(@vitest/coverage-v8@5.1.0)(msw@3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)):
+  vitest@5.1.0(@types/node@22.20.5)(@vitest/coverage-v8@5.1.0)(msw@3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)):
     dependencies:
       '@types/chai': 5.2.3
-      '@vitest/mocker': 5.1.0(msw@3.0.5(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
+      '@vitest/mocker': 5.1.0(msw@3.0.8(@types/node@22.20.5)(typescript@7.0.2)(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1)))(vite@8.3.5(@types/node@22.20.5)(yaml@2.9.1))
       chai: 6.3.0
       es-module-lexer: 2.3.2
       expect-type: 1.4.0
