@@ -234,7 +234,7 @@ importers:
         specifier: ^7.0.2009
         version: 7.0.2009
       tsdown:
-        specifier: 0.23.7
+        specifier: ^0.23.7
         version: 0.23.7(typescript@7.0.2)
       typescript:
         specifier: ^7.0.2
