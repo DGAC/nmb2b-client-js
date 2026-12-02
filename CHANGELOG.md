@@ -1,5 +1,25 @@
 # @dgac/nmb2b-client
 
+## 3.2.0
+
+### Minor Changes
+
+- [#423](https://github.com/DGAC/nmb2b-client-js/pull/423) [`33a995d`](https://github.com/DGAC/nmb2b-client-js/commit/33a995d48d84180113bca6435412f02724681d8d) Thanks [@kouak](https://github.com/kouak)! - Type hook parameters per query: narrowing on `service` and `query` types `input` as the query's request and `response` as its OK reply.
+  
+  ```typescript
+  createHook(() => ({
+    onRequestSuccess: ({ service, query, response }) => {
+      if (service === 'Flight' && query === 'queryFlightPlans') {
+        response.data?.summaries; // response: FlightPlanListReply & { status: 'OK' }, no cast
+      }
+    },
+  }));
+  ```
+
+### Patch Changes
+
+- [#432](https://github.com/DGAC/nmb2b-client-js/pull/432) [`e09379b`](https://github.com/DGAC/nmb2b-client-js/commit/e09379b0c913477805b23e68d4dcf7002d982367) Thanks [@kouak](https://github.com/kouak)! - Upgrade `tar` to v8, which fixes [GHSA-25mm-r35j-6hgm](https://github.com/advisories/GHSA-25mm-r35j-6hgm). Based on the advisory, this library did not use the vulnerable code path. The WSDL archive is now downloaded in full, up to 50 MB, before it is extracted.
+
 ## 3.1.1
 
 ### Patch Changes
