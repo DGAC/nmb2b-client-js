@@ -1,5 +1,5 @@
 import type { Readable } from 'node:stream';
-import { text } from 'node:stream/consumers';
+import { buffer, text } from 'node:stream/consumers';
 
 import axios, { AxiosHeaders } from 'axios';
 import { extract } from 'tar';
@@ -12,6 +12,12 @@ import { sanitizeError } from '../sanitizeError.ts';
 import { stripUrlCredentials } from '../stripUrlCredentials.ts';
 import { createAxiosConfig } from './createAxiosConfig.ts';
 const debug = createDebugLogger('wsdl-downloader');
+
+/**
+ * The archive is held in memory before it is extracted: about 400 KB today.
+ * The limit guards against an abnormal response, not against growth.
+ */
+export const MAX_WSDL_ARCHIVE_SIZE = 50 * 1024 * 1024;
 
 export async function downloadAndExtractWSDL(
   url: string,
@@ -36,6 +42,7 @@ export async function downloadAndExtractWSDL(
       // Error statuses resolve, to be handled below: the body is a stream, which
       // only `res` lets us read. The `.catch` sees failures without a response.
       validateStatus: null,
+      maxContentLength: MAX_WSDL_ARCHIVE_SIZE,
       ...options,
     })
     .catch((err: unknown) => {
@@ -81,21 +88,14 @@ export async function downloadAndExtractWSDL(
     });
   }
 
-  await new Promise<void>((resolve, reject) => {
-    // `pipe()` does not forward the source's errors: a connection lost while
-    // reading the archive is caught here.
-    res.data.on('error', (err) => {
-      reject(sanitizeError(err, { kind: 'network', url, messagePrefix }));
-    });
-
-    res.data
-      .pipe(extract({ cwd: outputDir, strip: 1 }))
-      .on('error', (err) => {
-        reject(sanitizeError(err, { kind: 'parse', url, messagePrefix }));
-      })
-      .on('close', () => {
-        debug('Downloaded and extracted WSDL files');
-        resolve();
-      });
+  // Not streamed into `extract()`, which would reject with download errors too.
+  const archive = await buffer(res.data).catch((err: unknown) => {
+    throw sanitizeError(err, { kind: 'network', url, messagePrefix });
   });
+
+  await extract({ input: archive, cwd: outputDir, strip: 1 }).catch((err: unknown) => {
+    throw sanitizeError(err, { kind: 'parse', url, messagePrefix });
+  });
+
+  debug('Downloaded and extracted WSDL files');
 }
